@@ -1765,6 +1765,7 @@ name = "iced_palace"
 version = "0.15.0-dev"
 dependencies = [
  "block2 0.6.2",
+ "dispatch2",
  "iced_core",
  "iced_palace_macros",
  "iced_runtime",

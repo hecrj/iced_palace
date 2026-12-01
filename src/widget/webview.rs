@@ -573,31 +573,21 @@ pub fn clear_all_browsing_data(data_directory: PathBuf) -> Result<(), std::io::E
     #[cfg(target_os = "macos")]
     {
         use block2::RcBlock;
+        use dispatch2::DispatchQueue;
         use objc2_foundation::{MainThreadMarker, NSDate};
         use objc2_web_kit::WKWebsiteDataStore;
 
-        use std::ffi::c_void;
-
-        // The main queue of `libdispatch`, used to hop onto the main thread:
-        // iced tasks are not guaranteed to run on the main thread, while
-        // WebKit (and `wry`) require it.
-        //
-        // The `dispatch_*` symbols come from `libSystem`, which is linked by
-        // default on Apple platforms, so no `#[link]` attribute is needed.
-        unsafe extern "C" {
-            fn dispatch_get_main_queue() -> *mut c_void;
-            fn dispatch_async(queue: *mut c_void, block: *mut c_void);
-        }
-
         let _ = data_directory;
 
-        let block = RcBlock::new(|| {
-            // Safety: blocks on the main queue run on the main thread, and
-            // the calls target the app-wide default data store. The block
-            // captures nothing, so moving it to the main thread is sound.
+        // WebKit (and `wry`) require the main thread, while iced tasks are
+        // not guaranteed to run on it, so dispatch the clear to the main
+        // queue.
+        DispatchQueue::main().exec_async(|| {
+            // Safety: the main queue is executed on the main thread, and the
+            // calls target the app-wide default data store.
             unsafe {
-                let mtm = MainThreadMarker::new()
-                    .expect("blocks on the main queue run on the main thread");
+                let mtm =
+                    MainThreadMarker::new().expect("the main queue is executed on the main thread");
                 let store = WKWebsiteDataStore::defaultDataStore(mtm);
                 let data_types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
                 let since = NSDate::dateWithTimeIntervalSince1970(0.0);
@@ -606,15 +596,6 @@ pub fn clear_all_browsing_data(data_directory: PathBuf) -> Result<(), std::io::E
                 store.removeDataOfTypes_modifiedSince_completionHandler(&data_types, &since, &done);
             }
         });
-
-        // Safety: `dispatch_async` retains the block for the main queue, so
-        // it remains valid past the drop of `block` below.
-        unsafe {
-            dispatch_async(
-                dispatch_get_main_queue(),
-                &*block as *const _ as *mut c_void,
-            );
-        }
 
         Ok(())
     }
