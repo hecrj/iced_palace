@@ -25,6 +25,7 @@ enum Message {
     Loaded(webview::Load),
     Errored(webview::Error),
     Ran(String),
+    Cleared(Result<(), webview::Error>),
     Keyboard(keyboard::Event),
 }
 
@@ -65,6 +66,11 @@ impl Example {
 
                 Task::none()
             }
+            Message::Cleared(result) => {
+                let _ = dbg!(result);
+
+                Task::none()
+            }
             Message::Keyboard(keyboard::Event::KeyPressed {
                 modified_key,
                 modifiers,
@@ -74,8 +80,8 @@ impl Example {
                     keyboard::Key::Named(Named::Backspace)
                         if modifiers.command() && modifiers.shift() =>
                     {
-                        let _ = webview::clear_all_browsing_data(self.data_directory.clone())
-                            .inspect_err(|error| eprintln!("{error}"));
+                        return webview::clear_all_browsing_data(self.data_directory.clone())
+                            .map(Message::Cleared);
                     }
                     keyboard::Key::Character("=") if modifiers.command() => {
                         self.scale_factor += 0.25;

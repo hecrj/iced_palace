@@ -552,24 +552,32 @@ pub fn run(target: impl Into<widget::Id>, javascript: impl Into<String>) -> Task
 /// anywhere (e.g. a settings screen). Pass the same directory you configured
 /// with [`Webview::data_directory`].
 ///
-/// ## Platform-specific:
+/// The returned task produces the result once the data has actually been
+/// deleted:
 ///
-/// - **Windows and Linux**: the data directory is deleted synchronously. The
-///   profile must be idle: while a webview is still using it, its browser
-///   process holds the profile files open (deletion then fails on Windows)
-///   and any data kept in memory would be written back to disk.
+/// - **Windows and Linux**: the data directory is deleted synchronously, so
+///   the result is produced right away. The profile must be idle: while a
+///   webview is still using it, its browser process holds the profile files
+///   open (deletion then fails on Windows) and any data kept in memory would
+///   be written back to disk.
 /// - **macOS**: all webviews share the app-wide default WebKit data store
 ///   (which is also why [`Webview::data_directory`] has no effect there), so
 ///   the `data_directory` argument is ignored and that store is cleared
-///   instead. The work is dispatched to the main queue, so this function
-///   returns before the data is actually removed.
+///   instead. The work is dispatched to the main queue, and the result is
+///   produced once WebKit reports the removal is complete.
 ///
 /// # Errors
 ///
-/// On Windows and Linux, an error is returned when the data directory cannot
+/// On Windows and Linux, an error is produced when the data directory cannot
 /// be deleted — typically because a webview is still using the profile. A
-/// missing directory is not an error: the profile is already empty.
-pub fn clear_all_browsing_data(data_directory: PathBuf) -> Result<(), std::io::Error> {
+/// missing directory is not an error: the profile is already empty. On
+/// macOS, the WebKit API does not report errors, so the result is `Ok` once
+/// the removal is complete. An error is produced instead if the removal
+/// never completes, e.g. because the application shuts down before the clear
+/// can run on the main queue.
+pub fn clear_all_browsing_data(data_directory: PathBuf) -> Task<Result<(), Error>> {
+    let (sender, receiver) = oneshot::channel();
+
     #[cfg(target_os = "macos")]
     {
         use block2::RcBlock;
@@ -579,36 +587,56 @@ pub fn clear_all_browsing_data(data_directory: PathBuf) -> Result<(), std::io::E
 
         let _ = data_directory;
 
-        // WebKit (and `wry`) require the main thread, while iced tasks are
-        // not guaranteed to run on it, so dispatch the clear to the main
-        // queue.
-        DispatchQueue::main().exec_async(|| {
-            // Safety: the main queue is executed on the main thread, and the
-            // calls target the app-wide default data store.
+        // WebKit (and `wry`) require the main thread, while iced tasks
+        // are not guaranteed to run on it, so dispatch the clear to the
+        // main queue and report back through the oneshot channel.
+        DispatchQueue::main().exec_async(move || {
+            // `RcBlock` only wraps `Fn` closures, so store the sender in
+            // a `Cell` and take it out on the block's single invocation.
+            let sender = Cell::new(Some(sender));
+            let done = RcBlock::new(move || {
+                if let Some(sender) = sender.take() {
+                    let _ = sender.send(Ok(()));
+                }
+            });
+
+            // Safety: the main queue is executed on the main thread, and
+            // the calls target the app-wide default data store.
             unsafe {
                 let mtm =
                     MainThreadMarker::new().expect("the main queue is executed on the main thread");
                 let store = WKWebsiteDataStore::defaultDataStore(mtm);
                 let data_types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
                 let since = NSDate::dateWithTimeIntervalSince1970(0.0);
-                let done = RcBlock::new(|| {});
 
                 store.removeDataOfTypes_modifiedSince_completionHandler(&data_types, &since, &done);
             }
         });
-
-        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        match std::fs::remove_dir_all(&data_directory) {
+        let result = match std::fs::remove_dir_all(&data_directory) {
             Ok(()) => Ok(()),
             // No profile yet, so nothing to clear.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
-        }
+        };
+
+        let _ = sender.send(result);
     }
+
+    Task::future(async move {
+        match receiver.await {
+            Ok(result) => result.map_err(wry::Error::Io).map_err(Arc::new),
+            // The sender was dropped without sending, e.g. because the
+            // application shut down before the clear could run: report a
+            // failure.
+            Err(_) => Err(Arc::new(wry::Error::Io(std::io::Error::other(
+                "clearing the browsing data was cancelled before it completed",
+            )))),
+        }
+    })
 }
 
 impl<'a, Message, Theme, Renderer> From<Webview<'a, Message>>
