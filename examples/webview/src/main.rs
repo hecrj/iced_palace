@@ -26,6 +26,7 @@ enum Message {
     Errored(webview::Error),
     Ran(String),
     Cleared(Result<(), webview::Error>),
+    NewWindow(webview::Url),
     Keyboard(keyboard::Event),
 }
 
@@ -71,6 +72,11 @@ impl Example {
 
                 Task::none()
             }
+            Message::NewWindow(url) => {
+                dbg!(url);
+
+                Task::none()
+            }
             Message::Keyboard(keyboard::Event::KeyPressed {
                 modified_key,
                 modifiers,
@@ -110,6 +116,7 @@ impl Example {
                 .on_navigate(is_trusted)
                 .on_load(Message::Loaded)
                 .on_error(Message::Errored)
+                .on_new_window(Message::NewWindow)
         ]
         .spacing(20)
         .padding(20)
