@@ -10,7 +10,7 @@ use iced_runtime::futures::futures::channel::oneshot;
 use iced_runtime::task;
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
 use std::cell::Cell;
@@ -33,6 +33,7 @@ pub struct Webview<'a, Message> {
     on_navigate: fn(Url) -> bool,
     on_load: Option<Box<dyn Fn(Load) -> Message + 'a>>,
     on_error: Option<Box<dyn Fn(Error) -> Message + 'a>>,
+    on_new_window: Option<Box<dyn Fn(Url) -> Message + 'a>>,
     id: Option<widget::Id>,
     data_directory: Option<PathBuf>,
 }
@@ -137,6 +138,7 @@ impl<'a, Message> Webview<'a, Message> {
             on_navigate: |_| true,
             on_load: None,
             on_error: None,
+            on_new_window: None,
             id: None,
             data_directory: None,
         }
@@ -167,6 +169,11 @@ impl<'a, Message> Webview<'a, Message> {
         self
     }
 
+    /// Sets the profile (data) directory of the webview.
+    ///
+    /// On Windows and Linux, this is also the directory that
+    /// [`clear_all_browsing_data`] deletes, so set it there if you intend to
+    /// use that function.
     pub fn data_directory(mut self, data_directory: impl Into<PathBuf>) -> Self {
         self.data_directory = Some(data_directory.into());
         self
@@ -186,6 +193,21 @@ impl<'a, Message> Webview<'a, Message> {
         self.on_error = Some(Box::new(on_error));
         self
     }
+
+    /// Sets the handler for new window requests.
+    ///
+    /// When a new window is requested (e.g. via the [`window.open`] web API),
+    /// it is denied and the requested URL is passed to the handler instead,
+    /// so the application can decide what to do with it (e.g. load it in the
+    /// same webview or open a new window).
+    ///
+    /// Without this handler, the default platform behavior applies.
+    ///
+    /// [`window.open`]: https://developer.mozilla.org/en-US/docs/Web/API/Window/open
+    pub fn on_new_window(mut self, on_new_window: impl Fn(Url) -> Message + 'a) -> Self {
+        self.on_new_window = Some(Box::new(on_new_window));
+        self
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -199,6 +221,7 @@ enum State {
         data_directory: Option<PathBuf>,
         bounds: Rectangle,
         loads: Rc<RefCell<Vec<Load>>>,
+        new_windows: Arc<Mutex<Vec<Url>>>,
         #[cfg(target_os = "macos")]
         cursor: Rc<Cell<Option<String>>>,
         #[cfg(target_os = "macos")]
@@ -279,6 +302,7 @@ where
                 _ => {
                     let bounds = layout.bounds();
                     let loads = Rc::new(RefCell::new(Vec::new()));
+                    let new_windows = Arc::new(Mutex::new(Vec::new()));
                     #[cfg(target_os = "macos")]
                     let cursor = Rc::new(Cell::new(None));
 
@@ -313,6 +337,22 @@ where
                             });
 
                             waker.wake();
+                        });
+                    }
+
+                    if self.on_new_window.is_some() {
+                        let new_windows = new_windows.clone();
+                        let waker = shell.waker().clone();
+
+                        webview = webview.with_new_window_req_handler(move |url, _features| {
+                            // The handler runs on a separate thread on
+                            // Windows, so the buffer is a `Mutex`.
+                            if let Ok(url) = Url::parse(&url) {
+                                new_windows.lock().unwrap().push(url);
+                                waker.wake();
+                            }
+
+                            wry::NewWindowResponse::Deny
                         });
                     }
 
@@ -367,6 +407,7 @@ where
                         data_directory: self.data_directory.clone(),
                         bounds,
                         loads,
+                        new_windows,
                         #[cfg(target_os = "macos")]
                         cursor,
                         #[cfg(target_os = "macos")]
@@ -402,13 +443,22 @@ where
         if let Event::Waken = event {
             let state = tree.state.downcast_mut::<State>();
 
-            let State::Ready { loads, .. } = state else {
+            let State::Ready {
+                loads, new_windows, ..
+            } = state
+            else {
                 return;
             };
 
             if let Some(on_load) = &self.on_load {
                 for load in loads.borrow_mut().drain(..) {
                     shell.publish(on_load(load));
+                }
+            }
+
+            if let Some(on_new_window) = &self.on_new_window {
+                for url in new_windows.lock().unwrap().drain(..) {
+                    shell.publish(on_new_window(url));
                 }
             }
         }
@@ -532,6 +582,101 @@ pub fn run(target: impl Into<widget::Id>, javascript: impl Into<String>) -> Task
     });
 
     Task::batch([run, receive])
+}
+
+/// Clears all browsing data (cookies, caches, local storage, ...) of the
+/// profile stored at the given `data_directory`.
+///
+/// This does **not** require a live [`Webview`] in the widget tree: it
+/// operates on the profile's data directly, so it can be called from
+/// anywhere (e.g. a settings screen). Pass the same directory you configured
+/// with [`Webview::data_directory`].
+///
+/// The returned task produces the result once the data has actually been
+/// deleted:
+///
+/// - **Windows and Linux**: the data directory is deleted synchronously, so
+///   the result is produced right away. The profile must be idle: while a
+///   webview is still using it, its browser process holds the profile files
+///   open (deletion then fails on Windows) and any data kept in memory would
+///   be written back to disk.
+/// - **macOS**: all webviews share the app-wide default WebKit data store
+///   (which is also why [`Webview::data_directory`] has no effect there), so
+///   the `data_directory` argument is ignored and that store is cleared
+///   instead. The work is dispatched to the main queue, and the result is
+///   produced once WebKit reports the removal is complete.
+///
+/// # Errors
+///
+/// On Windows and Linux, an error is produced when the data directory cannot
+/// be deleted — typically because a webview is still using the profile. A
+/// missing directory is not an error: the profile is already empty. On
+/// macOS, the WebKit API does not report errors, so the result is `Ok` once
+/// the removal is complete. An error is produced instead if the removal
+/// never completes, e.g. because the application shuts down before the clear
+/// can run on the main queue.
+pub fn clear_all_browsing_data(data_directory: PathBuf) -> Task<Result<(), Error>> {
+    let (sender, receiver) = oneshot::channel();
+
+    #[cfg(target_os = "macos")]
+    {
+        use block2::RcBlock;
+        use dispatch2::DispatchQueue;
+        use objc2_foundation::{MainThreadMarker, NSDate};
+        use objc2_web_kit::WKWebsiteDataStore;
+
+        let _ = data_directory;
+
+        // WebKit (and `wry`) require the main thread, while iced tasks
+        // are not guaranteed to run on it, so dispatch the clear to the
+        // main queue and report back through the oneshot channel.
+        DispatchQueue::main().exec_async(move || {
+            // `RcBlock` only wraps `Fn` closures, so store the sender in
+            // a `Cell` and take it out on the block's single invocation.
+            let sender = Cell::new(Some(sender));
+            let done = RcBlock::new(move || {
+                if let Some(sender) = sender.take() {
+                    let _ = sender.send(Ok(()));
+                }
+            });
+
+            // Safety: the main queue is executed on the main thread, and
+            // the calls target the app-wide default data store.
+            unsafe {
+                let mtm =
+                    MainThreadMarker::new().expect("the main queue is executed on the main thread");
+                let store = WKWebsiteDataStore::defaultDataStore(mtm);
+                let data_types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+                let since = NSDate::dateWithTimeIntervalSince1970(0.0);
+
+                store.removeDataOfTypes_modifiedSince_completionHandler(&data_types, &since, &done);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let result = match std::fs::remove_dir_all(&data_directory) {
+            Ok(()) => Ok(()),
+            // No profile yet, so nothing to clear.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+
+        let _ = sender.send(result);
+    }
+
+    Task::future(async move {
+        match receiver.await {
+            Ok(result) => result.map_err(wry::Error::Io).map_err(Arc::new),
+            // The sender was dropped without sending, e.g. because the
+            // application shut down before the clear could run: report a
+            // failure.
+            Err(_) => Err(Arc::new(wry::Error::Io(std::io::Error::other(
+                "clearing the browsing data was cancelled before it completed",
+            )))),
+        }
+    })
 }
 
 impl<'a, Message, Theme, Renderer> From<Webview<'a, Message>>
